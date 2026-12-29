@@ -10,13 +10,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Ekstrak proyek dari ZIP
         run: unzip -o KuroEmu_GitHub_Actions.zip -x ".github/*"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+
+      - name: Siapkan Android SDK 34
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
       - name: Unduh 4 core emulator (armeabi-v7a)
         run: |
           mkdir -p app/src/main/jniLibs/armeabi-v7a
@@ -25,11 +35,15 @@ jobs:
             curl -sL "$BASE/${CORE}.zip" -o "/tmp/${CORE}.zip"
             unzip -o "/tmp/${CORE}.zip" -d app/src/main/jniLibs/armeabi-v7a/ || true
           done
+          ls -lh app/src/main/jniLibs/armeabi-v7a/
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
+
       - name: Build KuroEmu APK
         run: gradle assembleRelease --no-daemon
+
       - uses: actions/upload-artifact@v4
         with:
           name: KuroEmu-v1.0-armeabi-v7a-APK
