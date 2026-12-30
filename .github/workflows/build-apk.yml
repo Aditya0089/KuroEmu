@@ -11,10 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ekstrak proyek & patch penyimpanan + Sync
+      - name: Ekstrak proyek & patch lengkap
         run: |
           unzip -o KuroEmu_GitHub_Actions.zip -x ".github/*"
-          sed -i '/setVariables/d' app/src/main/java/com/kuroemu/app/EmuActivity.kt
           sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />|' app/src/main/AndroidManifest.xml
           sed -i 's|import android.os.Build|import android.net.Uri\nimport android.os.Build\nimport android.os.Environment\nimport android.provider.Settings|' app/src/main/java/com/kuroemu/app/MainActivity.kt
           sed -i 's|fun syncLibrary() = runOnUiThread { pushLibraryToWeb() }|fun syncLibrary() = runOnUiThread { pushLibraryToWeb(); val psp = cachedRoms.count { it.platId == "psp" }; Toast.makeText(this@MainActivity, "Sync selesai: ${cachedRoms.size} ROM (PSP: $psp)", Toast.LENGTH_SHORT).show() }|' app/src/main/java/com/kuroemu/app/MainActivity.kt
@@ -73,6 +72,315 @@ jobs:
               }
           }
           EOF
+          cat > app/src/main/java/com/kuroemu/app/EmuActivity.kt << 'EOF'
+          package com.kuroemu.app
+
+          import android.content.pm.ActivityInfo
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.View
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import com.swordfish.libretrodroid.GLRetroView
+          import com.swordfish.libretrodroid.GLRetroViewData
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.util.zip.ZipInputStream
+
+          class EmuActivity : AppCompatActivity() {
+
+              private var retroView: GLRetroView? = null
+              private lateinit var store: PrefStore
+              private lateinit var platId: String
+              private lateinit var romPath: String
+              private lateinit var romTitle: String
+              private var isLandscape = false
+              private var padContainer: FrameLayout? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  store = PrefStore(this)
+                  platId = intent.getStringExtra("platId") ?: "snes"
+                  val coreSo = intent.getStringExtra("coreSo") ?: Platforms.byId(platId).coreSo
+                  romPath = intent.getStringExtra("romPath") ?: ""
+                  romTitle = intent.getStringExtra("romTitle") ?: "Game"
+                  val ori = intent.getStringExtra("ori") ?: Platforms.byId(platId).defaultOrientation
+                  applyOrientation(ori == "landscape")
+
+                  val sysDir = StoragePaths.systemDir(this)
+                  if (platId == "psp") ensurePpssppAssets(sysDir)
+
+                  val root = FrameLayout(this).apply { setBackgroundColor(0xFF07080B.toInt()) }
+                  val fullCore = File(applicationInfo.nativeLibraryDir, coreSo)
+                  val resolvedCore = if (fullCore.exists()) fullCore.absolutePath else coreSo
+
+                  val data = GLRetroViewData(this).apply {
+                      coreFilePath = resolvedCore
+                      gameFilePath = romPath
+                      systemDirectory = sysDir.absolutePath
+                      savesDirectory = StoragePaths.sramDir(this@EmuActivity, platId).absolutePath
+                      preferLowLatencyAudio = true
+                  }
+
+                  try {
+                      val rv = GLRetroView(this, data)
+                      lifecycle.addObserver(rv)
+                      retroView = rv
+                      root.addView(rv, FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      ))
+                  } catch (e: Exception) {
+                      val err = TextView(this).apply {
+                          text = "Gagal memuat core:\n$coreSo\n\n${e.message}"
+                          setTextColor(0xFFFCA5A5.toInt())
+                          textSize = 13f
+                          gravity = Gravity.CENTER
+                          setPadding(40, 40, 40, 40)
+                      }
+                      root.addView(err, FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      ))
+                  }
+
+                  padContainer = buildMinimalOverlay(store.padOpacity)
+                  root.addView(padContainer, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ))
+                  root.addView(buildTopBar(), FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP
+                  ))
+                  setContentView(root)
+              }
+
+              private fun ensurePpssppAssets(sysDir: File) {
+                  val target = File(sysDir, "PPSSPP")
+                  val marker = File(target, "ppge_atlas.zim")
+                  if (marker.exists()) return
+                  target.mkdirs()
+                  try {
+                      assets.open("PPSSPP.zip").use { input ->
+                          ZipInputStream(input).use { zis ->
+                              var entry = zis.nextEntry
+                              while (entry != null) {
+                                  val cleanName = entry.name.removePrefix("PPSSPP/")
+                                  val outFile = File(target, cleanName)
+                                  if (entry.isDirectory) {
+                                      outFile.mkdirs()
+                                  } else {
+                                      outFile.parentFile?.mkdirs()
+                                      FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                                  }
+                                  zis.closeEntry()
+                                  entry = zis.nextEntry
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun pillBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
+                  GradientDrawable().apply {
+                      setColor(fill)
+                      setStroke(dp(1), stroke)
+                      cornerRadius = dp(radiusDp).toFloat()
+                  }
+
+              private fun applyOrientation(land: Boolean) {
+                  isLandscape = land
+                  requestedOrientation = if (land) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+              }
+
+              private fun buildTopBar(): LinearLayout {
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      setBackgroundColor(0x990B0D12.toInt())
+                  }
+                  fun chip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+                      text = label
+                      textSize = 10f
+                      setTextColor(0xFFF3F4F6.toInt())
+                      setPadding(dp(10), dp(5), dp(10), dp(5))
+                      background = pillBg(0x18FFFFFF, 0x30FFFFFF, 99)
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { leftMargin = dp(5) }
+                      setOnClickListener { onClick() }
+                  }
+                  val title = TextView(this).apply {
+                      text = "$romTitle · ${platId.uppercase()}"
+                      textSize = 11f
+                      setTextColor(0xFFE5E7EB.toInt())
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      setPadding(dp(8), 0, dp(4), 0)
+                  }
+                  bar.addView(chip("←") { finish() })
+                  bar.addView(title)
+                  bar.addView(chip("Save") { saveState() })
+                  bar.addView(chip("Load") { loadState() })
+                  bar.addView(chip("P/L") { applyOrientation(!isLandscape) })
+                  bar.addView(chip("Eye") {
+                      val v = padContainer ?: return@chip
+                      v.visibility = if (v.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                  })
+                  return bar
+              }
+
+              private fun buildMinimalOverlay(opacity: Float): FrameLayout {
+                  val overlay = FrameLayout(this).apply { alpha = opacity }
+
+                  fun bindKey(view: View, keyCode: Int) {
+                      view.setOnTouchListener { _, ev ->
+                          when (ev.action) {
+                              MotionEvent.ACTION_DOWN -> retroView?.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode)
+                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> retroView?.sendKeyEvent(KeyEvent.ACTION_UP, keyCode)
+                          }
+                          true
+                      }
+                  }
+
+                  fun circleBtn(label: String, keyCode: Int, sizeDp: Int, strokeColor: Int = 0x45FFFFFF.toInt(), textColor: Int = 0xFFF3F4F6.toInt()): TextView =
+                      TextView(this).apply {
+                          text = label
+                          gravity = Gravity.CENTER
+                          textSize = 14f
+                          setTextColor(textColor)
+                          background = pillBg(0x16FFFFFF, strokeColor, 99)
+                          layoutParams = FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+                          bindKey(this, keyCode)
+                      }
+
+                  fun place(parent: FrameLayout, view: View, sizeDp: Int, xDp: Int, yDp: Int) {
+                      parent.addView(view, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+                          leftMargin = dp(xDp); topMargin = dp(yDp)
+                      })
+                  }
+
+                  // Left 3x3 Minimal Cross D-Pad (fixed FrameLayout so nothing clips)
+                  val dpad = FrameLayout(this)
+                  place(dpad, circleBtn("▲", KeyEvent.KEYCODE_DPAD_UP, 40), 40, 42, 0)
+                  place(dpad, circleBtn("◀", KeyEvent.KEYCODE_DPAD_LEFT, 40), 40, 0, 42)
+                  place(dpad, circleBtn("▶", KeyEvent.KEYCODE_DPAD_RIGHT, 40), 40, 84, 42)
+                  place(dpad, circleBtn("▼", KeyEvent.KEYCODE_DPAD_DOWN, 40), 40, 42, 84)
+                  overlay.addView(dpad, FrameLayout.LayoutParams(dp(124), dp(124), Gravity.BOTTOM or Gravity.START).apply {
+                      leftMargin = dp(20); bottomMargin = dp(22)
+                  })
+
+                  // Right 3x3 Face Buttons per platform
+                  val right = FrameLayout(this)
+                  when (platId) {
+                      "gba" -> {
+                          place(right, circleBtn("B", KeyEvent.KEYCODE_BUTTON_B, 48, 0x55FFFFFF, 0xFFF3F4F6.toInt()), 48, 6, 48)
+                          place(right, circleBtn("A", KeyEvent.KEYCODE_BUTTON_A, 48, 0x7793C5FD, 0xFFDBEAFE.toInt()), 48, 66, 22)
+                      }
+                      "psp" -> {
+                          place(right, circleBtn("△", KeyEvent.KEYCODE_BUTTON_X, 40, 0x776EE7B7, 0xFFA7F3D0.toInt()), 40, 42, 0)
+                          place(right, circleBtn("□", KeyEvent.KEYCODE_BUTTON_Y, 40, 0x77F9A8D4, 0xFFFBCFE8.toInt()), 40, 0, 42)
+                          place(right, circleBtn("○", KeyEvent.KEYCODE_BUTTON_A, 40, 0x77FCA5A5, 0xFFFECACA.toInt()), 40, 84, 42)
+                          place(right, circleBtn("✕", KeyEvent.KEYCODE_BUTTON_B, 40, 0x7793C5FD, 0xFFBFDBFE.toInt()), 40, 42, 84)
+                      }
+                      "snes" -> {
+                          place(right, circleBtn("X", KeyEvent.KEYCODE_BUTTON_X, 40, 0x7793C5FD, 0xFFBFDBFE.toInt()), 40, 42, 0)
+                          place(right, circleBtn("Y", KeyEvent.KEYCODE_BUTTON_Y, 40, 0x7786EFAC, 0xFFBBF7D0.toInt()), 40, 0, 42)
+                          place(right, circleBtn("A", KeyEvent.KEYCODE_BUTTON_A, 40, 0x77FCA5A5, 0xFFFECACA.toInt()), 40, 84, 42)
+                          place(right, circleBtn("B", KeyEvent.KEYCODE_BUTTON_B, 40, 0x77FDE047, 0xFFFEF08A.toInt()), 40, 42, 84)
+                      }
+                      else -> {
+                          place(right, circleBtn("X", KeyEvent.KEYCODE_BUTTON_X, 40), 40, 42, 0)
+                          place(right, circleBtn("Y", KeyEvent.KEYCODE_BUTTON_Y, 40), 40, 0, 42)
+                          place(right, circleBtn("A", KeyEvent.KEYCODE_BUTTON_A, 40), 40, 84, 42)
+                          place(right, circleBtn("B", KeyEvent.KEYCODE_BUTTON_B, 40), 40, 42, 84)
+                      }
+                  }
+                  overlay.addView(right, FrameLayout.LayoutParams(dp(124), dp(124), Gravity.BOTTOM or Gravity.END).apply {
+                      rightMargin = dp(20); bottomMargin = dp(22)
+                  })
+
+                  // Slim capsule L / R triggers
+                  fun trig(label: String, keyCode: Int): TextView = TextView(this).apply {
+                      text = label
+                      gravity = Gravity.CENTER
+                      textSize = 11f
+                      setTextColor(0xFFD1D5DB.toInt())
+                      background = pillBg(0x16FFFFFF, 0x38FFFFFF, 99)
+                      bindKey(this, keyCode)
+                  }
+                  overlay.addView(trig("L", KeyEvent.KEYCODE_BUTTON_L1), FrameLayout.LayoutParams(dp(76), dp(28), Gravity.TOP or Gravity.START).apply {
+                      leftMargin = dp(16); topMargin = dp(52)
+                  })
+                  overlay.addView(trig("R", KeyEvent.KEYCODE_BUTTON_R1), FrameLayout.LayoutParams(dp(76), dp(28), Gravity.TOP or Gravity.END).apply {
+                      rightMargin = dp(16); topMargin = dp(52)
+                  })
+
+                  // Slim SELECT / START pills
+                  val sysRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+                  fun sysPill(label: String, keyCode: Int): TextView = TextView(this).apply {
+                      text = label
+                      gravity = Gravity.CENTER
+                      textSize = 9f
+                      setTextColor(0xFFD1D5DB.toInt())
+                      background = pillBg(0x14FFFFFF, 0x2EFFFFFF, 99)
+                      layoutParams = LinearLayout.LayoutParams(dp(58), dp(24)).apply { leftMargin = dp(6); rightMargin = dp(6) }
+                      bindKey(this, keyCode)
+                  }
+                  sysRow.addView(sysPill("SELECT", KeyEvent.KEYCODE_BUTTON_SELECT))
+                  sysRow.addView(sysPill("START", KeyEvent.KEYCODE_BUTTON_START))
+                  overlay.addView(sysRow, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  ).apply { bottomMargin = dp(14) })
+
+                  return overlay
+              }
+
+              private fun stateFile(): File =
+                  File(StoragePaths.statesDir(this, platId), "${File(romPath).nameWithoutExtension}.state")
+
+              private fun saveState() {
+                  val rv = retroView ?: return
+                  stateFile().writeBytes(rv.serializeState())
+                  Toast.makeText(this, "Save State disimpan", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun loadState() {
+                  val rv = retroView ?: return
+                  val f = stateFile()
+                  if (!f.exists()) { Toast.makeText(this, "Belum ada Save State", Toast.LENGTH_SHORT).show(); return }
+                  rv.unserializeState(f.readBytes())
+                  Toast.makeText(this, "Save State dimuat", Toast.LENGTH_SHORT).show()
+              }
+
+              override fun onResume() { super.onResume(); retroView?.onResume() }
+              override fun onPause() { retroView?.onPause(); super.onPause() }
+
+              override fun onDestroy() {
+                  try {
+                      val sram = retroView?.serializeSRAM()
+                      if (sram != null && sram.isNotEmpty()) {
+                          File(StoragePaths.sramDir(this, platId), "${File(romPath).nameWithoutExtension}.srm").writeBytes(sram)
+                      }
+                  } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
 
       - uses: actions/setup-java@v4
         with:
@@ -87,15 +395,16 @@ jobs:
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$SDK/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Unduh 4 core emulator (armeabi-v7a)
+      - name: Unduh 4 core emulator & aset PPSSPP
         run: |
-          mkdir -p app/src/main/jniLibs/armeabi-v7a
+          mkdir -p app/src/main/jniLibs/armeabi-v7a app/src/main/assets
           BASE="https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a"
           for CORE in snes9x_libretro_android.so mgba_libretro_android.so melonds_libretro_android.so ppsspp_libretro_android.so; do
             curl -sL "$BASE/${CORE}.zip" -o "/tmp/${CORE}.zip"
             unzip -o "/tmp/${CORE}.zip" -d app/src/main/jniLibs/armeabi-v7a/ || true
           done
-          ls -lh app/src/main/jniLibs/armeabi-v7a/
+          curl -sL "https://buildbot.libretro.com/assets/system/PPSSPP.zip" -o app/src/main/assets/PPSSPP.zip
+          ls -lh app/src/main/jniLibs/armeabi-v7a/ app/src/main/assets/PPSSPP.zip
 
       - uses: gradle/actions/setup-gradle@v4
         with:
