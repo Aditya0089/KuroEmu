@@ -11,10 +11,132 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ekstrak proyek dari ZIP
+      - name: Ekstrak proyek & patch penyimpanan + Sync
         run: |
           unzip -o KuroEmu_GitHub_Actions.zip -x ".github/*"
           sed -i '/setVariables/d' app/src/main/java/com/kuroemu/app/EmuActivity.kt
+
+          python3 - << 'PY'
+          # 1. Add MANAGE_EXTERNAL_STORAGE permission
+          mf = 'app/src/main/AndroidManifest.xml'
+          txt = open(mf, encoding='utf-8').read()
+          perm = '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n'
+          if 'MANAGE_EXTERNAL_STORAGE' not in txt:
+              txt = txt.replace('<uses-permission android:name="android.permission.INTERNET" />',
+                                '<uses-permission android:name="android.permission.INTERNET" />\n' + perm)
+              open(mf, 'w', encoding='utf-8').write(txt)
+
+          # 2. Scan BOTH /storage/emulated/0/KuroEmu and Android/data/... + subfolders
+          rs = '''package com.kuroemu.app
+
+          import android.content.Context
+          import android.os.Environment
+          import java.io.File
+
+          object RomScanner {
+              fun cleanTitle(fileName: String): String {
+                  return fileName
+                      .substringBeforeLast('.')
+                      .replace(Regex("""\\s*\\([^)]*\\)"""), "")
+                      .replace(Regex("""\\s*\\[[^]]*]"""), "")
+                      .replace('_', ' ')
+                      .trim()
+              }
+
+              private fun candidateRomsDirs(ctx: Context, platId: String): List<File> {
+                  val dirs = mutableListOf<File>()
+                  dirs.add(File(Environment.getExternalStorageDirectory(), "KuroEmu/roms/$platId"))
+                  ctx.getExternalFilesDir(null)?.let { dirs.add(File(it, "KuroEmu/roms/$platId")) }
+                  dirs.forEach { try { it.mkdirs() } catch (_: Exception) {} }
+                  return dirs.distinctBy { it.absolutePath }
+              }
+
+              fun scanPlatform(ctx: Context, plat: PlatformSpec, store: PrefStore): List<RomItem> {
+                  val boxDir = StoragePaths.boxartDir(ctx, plat.id)
+                  val meta = store.getGameMeta()
+                  val seen = HashSet<String>()
+                  val found = mutableListOf<File>()
+                  for (dir in candidateRomsDirs(ctx, plat.id)) {
+                      try {
+                          dir.walkTopDown().maxDepth(3).filter {
+                              it.isFile && it.extension.lowercase() in plat.exts
+                          }.forEach { f ->
+                              if (seen.add(f.absolutePath)) found.add(f)
+                          }
+                      } catch (_: Exception) {}
+                  }
+                  found.sortBy { it.name.lowercase() }
+
+                  return found.map { f ->
+                      val baseName = f.nameWithoutExtension
+                      val id = "${plat.id}:$baseName"
+                      val m = meta.optJSONObject(id)
+                      val poster = listOf("jpg", "jpeg", "png", "webp")
+                          .map { File(boxDir, "$baseName.$it") }
+                          .firstOrNull { it.exists() }?.absolutePath
+                      RomItem(
+                          id = id,
+                          platId = plat.id,
+                          title = cleanTitle(f.name),
+                          fileName = f.name,
+                          path = f.absolutePath,
+                          sizeBytes = f.length(),
+                          posterPath = poster,
+                          favorite = m?.optBoolean("fav", false) ?: false,
+                          orientation = m?.optString("ori", plat.defaultOrientation) ?: plat.defaultOrientation,
+                          lastPlayedMs = m?.optLong("last", 0L) ?: 0L
+                      )
+                  }
+              }
+          }
+          '''
+          import textwrap
+          open('app/src/main/java/com/kuroemu/app/RomScanner.kt', 'w', encoding='utf-8').write(textwrap.dedent(rs).lstrip())
+
+          # 3. Request MANAGE_EXTERNAL_STORAGE on Android 11+ & add Toast feedback on Sync
+          ma = 'app/src/main/java/com/kuroemu/app/MainActivity.kt'
+          mtxt = open(ma, encoding='utf-8').read()
+          mtxt = mtxt.replace(
+              'import android.os.Build',
+              'import android.net.Uri\nimport android.os.Build\nimport android.os.Environment\nimport android.provider.Settings'
+          )
+          old_perm = '''    private fun checkPermissions() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            if (!ok) {
+                permLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            }
+        }
+    }'''
+          new_perm = '''    private fun checkPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                try {
+                    val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+                    startActivity(i)
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            }
+        } else {
+            val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            if (!ok) {
+                permLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            }
+        }
+    }'''
+          if old_perm in mtxt:
+              mtxt = mtxt.replace(old_perm, new_perm)
+
+          old_sync = 'fun syncLibrary() = runOnUiThread { pushLibraryToWeb() }'
+          new_sync = '''fun syncLibrary() = runOnUiThread {
+            pushLibraryToWeb()
+            val psp = cachedRoms.count { it.platId == "psp" }
+            Toast.makeText(this@MainActivity, "Sync selesai: ${cachedRoms.size} ROM (PSP: $psp)", Toast.LENGTH_SHORT).show()
+        }'''
+          mtxt = mtxt.replace(old_sync, new_sync)
+          open(ma, 'w', encoding='utf-8').write(mtxt)
+          PY
 
       - uses: actions/setup-java@v4
         with:
